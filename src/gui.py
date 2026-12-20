@@ -125,7 +125,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.last_cycle = 0
 
-        self.setWindowTitle("NetworkAccess v0.5")
+        self.setWindowTitle("NetworkAccess v0.6")
         self.resize(800, 700)
         self.setMinimumSize(680, 580)
 
@@ -253,9 +253,9 @@ class MainWindow(QMainWindow):
 
         self.profile_box.currentIndexChanged.connect(self.show_profile)
 
-        button = QPushButton("Выбрать профиль")
-        button.clicked.connect(self.select_profile)
-        layout.addWidget(button)
+        self.profile_select_button = QPushButton("Выбрать профиль")
+        self.profile_select_button.clicked.connect(self.select_profile)
+        layout.addWidget(self.profile_select_button)
 
         self.show_profile()
 
@@ -289,7 +289,7 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QLabel("Интервал мониторинга: 60 секунд"))
 
-        layout.addWidget(QLabel("Сетевое ядро NetworkAccess v0.5"))
+        layout.addWidget(QLabel("Сетевое ядро NetworkAccess v0.6"))
 
         layout.addStretch()
 
@@ -302,16 +302,30 @@ class MainWindow(QMainWindow):
 
         table.setEditTriggers(QTableWidget.NoEditTriggers)
 
-    def toggle_engine(self):
+    def operation_busy(self):
         worker = getattr(self, "engine_worker", None)
+        controller = getattr(self.monitor, "auto_switch", None)
+        return bool(
+            getattr(self, "_pending_action", None)
+            or (worker is not None and worker.isRunning())
+            or (controller is not None and controller.lock.locked())
+        )
 
-        if getattr(self, "_closing", False):
-            return
+    def set_operation_controls(self, busy):
+        enabled = not busy and not getattr(self, "_closing", False)
+        diagnostic_busy = self.worker is not None and self.worker.isRunning()
+        self.power_button.setEnabled(enabled)
+        for name in ("home_profile", "profile_box", "profile_select_button"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(enabled)
+        for name in ("check_button", "details_button", "monitor_box"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(enabled and not diagnostic_busy)
 
-        if getattr(self, "_pending_action", None):
-            return
-
-        if worker is not None and worker.isRunning():
+    def toggle_engine(self):
+        if getattr(self, "_closing", False) or self.operation_busy():
             return
 
         if self.worker and self.worker.isRunning():
@@ -325,7 +339,7 @@ class MainWindow(QMainWindow):
             action = "stop" if self.engine.is_running() else "start"
 
         self._pending_action = action
-        self.power_button.setEnabled(False)
+        self.set_operation_controls(True)
         self.timer.stop()
 
         self.status_label.setText("Запуск..." if action == "start" else "Остановка...")
@@ -364,15 +378,22 @@ class MainWindow(QMainWindow):
             self.write_log(
                 "Запуск выполнен" if action == "start" else "Остановка выполнена"
             )
+            if action == "start" and self.engine.dns.warning:
+                self.write_log(self.engine.dns.warning)
+            if action == "start" and getattr(self.engine, "scan_completed_in_start", False):
+                self.write_log(f"Подбор завершён. Активный профиль: {self.engine.running_profile}")
+                self.write_log("Если открытое во время подбора приложение не восстановило связь, переподключитесь.")
         else:
-            self.write_log(error or "Ошибка операции")
+            # refresh_status should not append the same error a second time.
+            self._shown_engine_error = error or "Ошибка операции"
+            self.write_log(self._shown_engine_error)
 
     def engine_operation_finished(self):
         if getattr(self, "_closing", False):
             self.monitor.stop_event.set()
             return
 
-        self.power_button.setEnabled(True)
+        self.set_operation_controls(False)
 
         if self.engine.is_running():
             if not self.monitor.is_running():
@@ -388,6 +409,8 @@ class MainWindow(QMainWindow):
         self.timer.start(1000)
 
     def refresh_status(self):
+        if self.operation_busy():
+            return
         if not self.engine.lock.acquire(blocking=False):
             return
 
@@ -428,6 +451,8 @@ class MainWindow(QMainWindow):
             self.display_results(results)
 
     def start_diagnostics(self):
+        if self.operation_busy() or getattr(self, "_closing", False):
+            return
         if self.monitor.is_running():
             self.write_log("Сначала отключите автоматический мониторинг")
             return
@@ -509,9 +534,10 @@ class MainWindow(QMainWindow):
         self.write_log("Ошибка: " + error)
 
     def diagnostics_finished(self):
-        self.check_button.setEnabled(True)
-        self.details_button.setEnabled(True)
-        self.monitor_box.setEnabled(True)
+        enabled = not self.operation_busy() and not getattr(self, "_closing", False)
+        self.check_button.setEnabled(enabled)
+        self.details_button.setEnabled(enabled)
+        self.monitor_box.setEnabled(enabled)
 
         self.check_button.setText("Проверить соединение")
 
@@ -526,6 +552,8 @@ class MainWindow(QMainWindow):
         )
 
     def select_profile(self):
+        if self.operation_busy() or getattr(self, "_closing", False):
+            return
         profile_id = self.profile_box.currentData()
 
         if self.config.select_profile(profile_id):
@@ -536,6 +564,11 @@ class MainWindow(QMainWindow):
             self.write_log("Выбран профиль: " + profile["name"])
 
     def toggle_monitor(self, enabled):
+        if enabled and (self.operation_busy() or getattr(self, "_closing", False)):
+            previous = self.monitor_box.blockSignals(True)
+            self.monitor_box.setChecked(False)
+            self.monitor_box.blockSignals(previous)
+            return
         if enabled:
             result = self.monitor.start()
             self.write_log("Мониторинг запущен: " + str(result))
@@ -746,7 +779,7 @@ class RedesignedWindow(MainWindow):
         header.addWidget(name)
         header.addStretch()
 
-        version = QLabel("v0.5")
+        version = QLabel("v0.6")
         version.setStyleSheet("color: #aaaaaa;")
         header.addWidget(version)
 
@@ -859,6 +892,7 @@ class RedesignedWindow(MainWindow):
 
         self.startup_caption = QLabel("")
         self.startup_caption.setAlignment(Qt.AlignCenter)
+        self.startup_caption.setWordWrap(True)
         self.startup_caption.setStyleSheet("color: #929da8; font-size: 11px;")
         layout.addWidget(self.startup_caption)
 
@@ -979,6 +1013,8 @@ class RedesignedWindow(MainWindow):
             button.setIcon(make_icon(icon_name, "#369fff" if active else "#cccccc"))
 
     def refresh_status(self):
+        if self.operation_busy():
+            return
         if not self.engine.lock.acquire(blocking=False):
             return
 
@@ -1160,6 +1196,8 @@ class RedesignedWindow(MainWindow):
                     latency.setStyleSheet("color: #888888;")
 
     def start_diagnostics(self):
+        if self.operation_busy() or getattr(self, "_closing", False):
+            return
         if self.monitor.is_running():
             return
 
@@ -1246,6 +1284,8 @@ class RedesignedWindow(MainWindow):
         self.details_table.setRowCount(0)
 
     def change_home_profile(self):
+        if self.operation_busy() or getattr(self, "_closing", False):
+            return
         profile_id = self.home_profile.currentData()
         index = self.profile_box.findData(profile_id)
 
@@ -1254,6 +1294,8 @@ class RedesignedWindow(MainWindow):
             self.select_profile()
 
     def select_profile(self):
+        if self.operation_busy() or getattr(self, "_closing", False):
+            return
         super().select_profile()
 
         active = self.config.get_active_profile()["id"]
@@ -1305,15 +1347,12 @@ class RedesignedWindow(MainWindow):
     def update_startup_progress(self):
         import json
 
-        worker = getattr(self, "engine_worker", None)
-        controller = self.monitor.auto_switch
-
-        busy = (worker is not None and worker.isRunning()) or (
-            controller is not None and controller.lock.locked()
-        )
-
+        busy = self.operation_busy()
         was_busy = getattr(self, "_operation_was_busy", False)
         self._operation_was_busy = busy
+
+        if busy != was_busy:
+            self.set_operation_controls(busy)
 
         if not busy:
             self.startup_bar.hide()
@@ -1339,7 +1378,13 @@ class RedesignedWindow(MainWindow):
             self.startup_bar.setRange(0, total)
             self.startup_bar.setValue(done)
 
-            self.startup_caption.setText(f"{done}/{total} · {name}")
+            if done < total:
+                self.status_label.setText("Подбор конфигураций...")
+                self.startup_caption.setText(
+                    f"Проверка {done + 1}/{total} · {name}\nДождитесь окончания подбора."
+                )
+            else:
+                self.startup_caption.setText("Выбор рабочей конфигурации...")
 
         except (OSError, ValueError, KeyError):
             self.startup_bar.setRange(0, 0)

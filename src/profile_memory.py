@@ -35,7 +35,7 @@ class ProfileMemory:
                 (row[0], resource, status, latency_ms, row[1], dns_mode),
             )
 
-    def get_working(self, resource):
+    def get_working(self, resource, minimum_result_id=0):
         if resource not in RESOURCES:
             raise ValueError("Unsupported resource")
 
@@ -49,6 +49,7 @@ class ProfileMemory:
                 AND r.resource=?
                 AND r.revision=p.revision
                 AND r.status='OK'
+                AND r.id>?
                 AND r.id=(
                     SELECT MAX(r2.id)
                     FROM profile_results r2
@@ -59,7 +60,7 @@ class ProfileMemory:
                 )
                 ORDER BY r.latency_ms IS NULL, r.latency_ms
             """,
-                (resource,),
+                (resource, minimum_result_id),
             ).fetchall()
 
             return rows

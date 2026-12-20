@@ -22,7 +22,7 @@ from network_analyzer import NetworkAnalyzer
 
 def main():
     print("=" * 50)
-    print("NetworkAccess v0.5")
+    print("NetworkAccess v0.6")
     print("SYSTEM CHECK")
     print("=" * 50)
 

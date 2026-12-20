@@ -31,8 +31,37 @@ def run(args, timeout=20):
     )
 
 
-def service():
-    return run(["sc.exe", "query", "WinDivert"])
+def ensure_no_other_engine():
+    result = run(["tasklist.exe", "/FO", "CSV", "/NH"], 10)
+    if result.returncode != 0:
+        raise RuntimeError("Unable to check other winws processes")
+    names = {
+        row[0].lower()
+        for row in csv.reader(result.stdout.splitlines())
+        if row
+    }
+    if names.intersection({"winws.exe", "winws2.exe"}):
+        raise RuntimeError("Another winws process exists; driver left untouched")
+
+
+def driver_snapshot():
+    from driver_inspector import DriverInspector
+
+    return query_driver(), DriverInspector().inspect()
+
+
+def driver_absent(service, inspection):
+    return service["returncode"] == 1060 and inspection["status"] == "ABSENT"
+
+
+def ensure_idle():
+    ensure_no_other_engine()
+    service, inspection = driver_snapshot()
+    if not driver_absent(service, inspection):
+        raise RuntimeError(
+            "Existing WinDivert driver; close the owning program. "
+            + str(inspection.get("path") or inspection["status"])
+        )
 
 
 def parse(path, root):
@@ -138,6 +167,7 @@ def probes(quic):
 
 
 def cleanup(p):
+    # Stop only the process this test started.
     if p.poll() is None:
         p.terminate()
         try:
@@ -145,22 +175,37 @@ def cleanup(p):
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait(5)
-    if (
-        "winws.exe"
-        in run(["tasklist.exe", "/FI", "IMAGENAME eq winws.exe"]).stdout.lower()
-    ):
-        raise RuntimeError("Another winws process exists; driver left untouched")
-    s = service()
-    if s.returncode == 0:
-        run(["sc.exe", "stop", "WinDivert"])
-        for _ in range(20):
-            s = service()
-            if s.returncode == 1060:
-                return
-            time.sleep(0.5)
-        raise RuntimeError("WinDivert cleanup failed; no further profiles will run")
-    if s.returncode != 1060:
-        raise RuntimeError("Unknown driver state")
+
+    # Allow WinDivert to unload by itself before requesting a driver stop.
+    for _ in range(5):
+        ensure_no_other_engine()
+        service, inspection = driver_snapshot()
+        if driver_absent(service, inspection):
+            return
+        if inspection["status"] in ("FOREIGN", "UNKNOWN"):
+            raise RuntimeError("WinDivert ownership changed; driver left untouched")
+        time.sleep(0.5)
+
+    ensure_no_other_engine()
+    service, inspection = driver_snapshot()
+    if driver_absent(service, inspection):
+        return
+
+    if service["returncode"] == 0 and inspection["status"] == "OWN":
+        if service["state"] not in (1, 3):
+            run(["sc.exe", "stop", "WinDivert"], 15)
+    elif not (service["returncode"] == 1060 and inspection["status"] == "OWN"):
+        raise RuntimeError("Unexpected WinDivert state; driver left untouched")
+
+    for _ in range(20):
+        ensure_no_other_engine()
+        service, inspection = driver_snapshot()
+        if driver_absent(service, inspection):
+            return
+        if inspection["status"] in ("FOREIGN", "UNKNOWN"):
+            raise RuntimeError("WinDivert ownership changed; no further profiles will run")
+        time.sleep(0.5)
+    raise RuntimeError("WinDivert cleanup failed; no further profiles will run")
 
 
 def main():
@@ -176,15 +221,7 @@ def main():
         sys.exit("Engine integrity failed")
     if not exe.is_file():
         sys.exit("Missing " + str(exe))
-    if service().returncode != 1060:
-        sys.exit(
-            "WinDivert is already registered. Stop the existing driver through its owning application first."
-        )
-    if (
-        "winws.exe"
-        in run(["tasklist.exe", "/FI", "IMAGENAME eq winws.exe"]).stdout.lower()
-    ):
-        sys.exit("Existing winws process; stop it first.")
+    ensure_idle()
     synchronize()
     project = APP_ROOT
 
@@ -284,6 +321,7 @@ def main():
             fail(label, e)
             continue
         cmd = subprocess.list2cmdline([str(exe)]) + " " + args
+        ensure_idle()
         try:
             d = run(cmd + " --dry-run", 15)
             if d.returncode:
@@ -291,14 +329,7 @@ def main():
         except Exception as e:
             fail(label, e)
             continue
-        if (
-            service().returncode != 1060
-            or "winws.exe"
-            in run(["tasklist.exe", "/FI", "IMAGENAME eq winws.exe"]).stdout.lower()
-        ):
-            sys.exit(
-                "Existing driver or engine detected; stopping tests to avoid interference."
-            )
+        ensure_idle()
         with (out / (label + ".log")).open("wb") as log:
             p = subprocess.Popen(
                 cmd,
@@ -321,6 +352,12 @@ def main():
                 fail(label, e)
             finally:
                 cleanup(p)
+
+    if (DATA_DIR / "cancel_analysis.flag").exists():
+        print("Analysis cancelled", flush=True)
+        return 2
+    ensure_idle()
+    publish_progress(len(files), "Analysis completed")
     print("\nFINAL SUMMARY (HTTPS reachability, not video/login):")
     for label in ["BASELINE"] + [p.stem for p in files]:
         print(

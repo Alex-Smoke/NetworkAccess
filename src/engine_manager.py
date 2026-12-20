@@ -313,6 +313,8 @@ class DnsEngineManager(BaseEngineManager):
                 return False
 
             try:
+                # Unsupported native DoH leaves Windows DNS unchanged.
+                # Other failures still raise and prevent startup.
                 self.dns.enable()
 
                 if not super().start():
@@ -353,7 +355,9 @@ class ScanEngineManager(DnsEngineManager):
         self.scan_state = ScanState()
 
     def analysis_required(self):
-        return self.scan_state.needs_scan()
+        from profile_selector import ProfileSelector
+
+        return self.scan_state.needs_scan() or not ProfileSelector().get_candidates()
 
 
 class SwitchEngineManager(ScanEngineManager):
@@ -444,15 +448,17 @@ class RecoveryEngineManager(SwitchEngineManager):
 class AnalysisEngineManager(RecoveryEngineManager):
     def run_profile_analysis(self):
         import sys
+        from profile_catalog import synchronize
+        from profile_selector import ProfileSelector
+        from profile_tester import ensure_idle
 
         with self.lock:
             if self.is_running():
                 self.last_error = "Stop engine before analysis"
                 return False
 
-            self.scan_state.reset()
-
             try:
+                self.scan_state.reset()
                 logging.info("Profile analysis started")
 
                 result = subprocess.run(
@@ -470,15 +476,42 @@ class AnalysisEngineManager(RecoveryEngineManager):
                     ),
                     cwd=str(ROOT),
                     timeout=3600,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
 
+                if result.returncode == 2 or (DATA_DIR / "cancel_analysis.flag").exists():
+                    raise RuntimeError("Подбор конфигураций отменён")
+
                 if result.returncode != 0:
-                    raise RuntimeError(f"Analysis failed: {result.returncode}")
+                    detail = (result.stderr or result.stdout or "").strip()[-2000:]
+                    raise RuntimeError(f"Ошибка подбора ({result.returncode}): {detail}")
+
+                # The tester must have released its process and driver before
+                # any results can become the active pool.
+                ensure_idle()
+                synchronize()
+                if not self.scan_state.all_profiles_tested(allow_profile_errors=True):
+                    raise RuntimeError("Проверены не все конфигурации")
+
+                candidates = ProfileSelector().get_candidates(allow_unpublished=True)
+                if not candidates:
+                    raise RuntimeError(
+                        "Не найдены конфигурации, доступные одновременно для YouTube и Discord"
+                    )
+
+                if (DATA_DIR / "cancel_analysis.flag").exists():
+                    raise RuntimeError("Подбор конфигураций отменён")
 
                 self.scan_state.mark_completed()
-
-                logging.info("Profile analysis completed")
+                logging.info(
+                    "Profile analysis completed: %s eligible; best: %s",
+                    len(candidates),
+                    candidates[0]["name"],
+                )
                 return True
 
             except Exception as error:
@@ -488,10 +521,16 @@ class AnalysisEngineManager(RecoveryEngineManager):
 
     def start(self):
         with self.lock:
+            self.scan_completed_in_start = False
             if self._profile_override is None:
                 if self.analysis_required():
                     if not self.run_profile_analysis():
                         return False
+                    self.scan_completed_in_start = True
+
+            if not self.scan_state.is_completed():
+                self.last_error = "Дождитесь завершения полного подбора конфигураций"
+                return False
 
             return super().start()
 
@@ -612,7 +651,9 @@ class EngineManager(DnsRecoveryEngineManager):
 
             if driver["status"] == "FOREIGN":
                 self.last_error = (
-                    "External WinDivert driver detected: " + driver["path"]
+                    "Обнаружен сторонний WinDivert. Закройте программу, "
+                    "которая его использует, и повторите запуск. "
+                    "Путь к драйверу: " + driver["path"]
                 )
                 logging.warning(self.last_error)
                 return False
